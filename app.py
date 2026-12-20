@@ -1302,7 +1302,7 @@ def _bot_loop():
                         clean = re.sub(r"\s+", "", text)[:12] or "FARUK"
                         _update_user(uid, prefix=clean)
                         u = _get_user(uid)
-                                                _send_msg(chat_id, f"✅ <b>ɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ :</b> <code>{clean}</code>\n\n" + _main_text(u), _main_kb(u, is_admin))
+                        _send_msg(chat_id, f"✅ <b>ɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ :</b> <code>{clean}</code>\n\n" + _main_text(u), _main_kb(u, is_admin))
 
                     elif wait == "custom_count":
                         if not text.isdigit() or not (1 <= int(text) <= 100):
