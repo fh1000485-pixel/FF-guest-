@@ -717,6 +717,109 @@ _PAYLOAD = (
     '2+k*RxunWTX&+!&Lvi(hZ`b4Ly~IT{V>Mpcl~Vs`'
 )
 
+import json
+import re
+import threading
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+_state = {
+    "running": False,
+    "logs": "Ready. Settings select karke Start dabao.\n",
+}
+_lock = threading.Lock()
+
+_HTML = """<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SITAL Guest Gen OB56</title>
+  <style>
+    body { background: #0d1117; color: #e6edf3; font-family: sans-serif; padding: 16px; max-width: 600px; margin: auto; }
+    h2 { color: #58a6ff; text-align: center; }
+    label { display: block; margin-top: 10px; font-size: 14px; color: #8b949e; }
+    input, select { width: 100%; padding: 10px; margin-top: 4px; border-radius: 8px; border: 1px solid #30363d; background: #161b22; color: #fff; box-sizing: border-box; }
+    button { width: 100%; padding: 12px; margin-top: 16px; border: none; border-radius: 8px; background: #238636; color: #fff; font-size: 16px; font-weight: bold; cursor: pointer; }
+    button:disabled { background: #484f58; }
+    .downloads { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+    .downloads a { flex: 1; text-align: center; padding: 10px; background: #1f6feb; color: #fff; text-decoration: none; border-radius: 8px; font-size: 13px; font-weight: bold; }
+    pre { background: #010409; border: 1px solid #30363d; padding: 12px; border-radius: 8px; height: 340px; overflow-y: auto; font-size: 12px; white-space: pre-wrap; margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <h2>⚡ SITAL GUEST GEN OB56 ⚡</h2>
+
+  <label>How many accounts?</label>
+  <input id="count" type="number" value="10" min="1" max="100">
+
+  <label>Region</label>
+  <select id="region">
+    <option value="IND">IND</option>
+    <option value="BD">BD</option>
+    <option value="SG">SG</option>
+    <option value="ID">ID</option>
+    <option value="ME">ME</option>
+    <option value="PK">PK</option>
+  </select>
+
+  <label>Name Prefix</label>
+  <input id="prefix" type="text" value="SITAL">
+
+  <label>Active Mode (Only IND)</label>
+  <select id="active">
+    <option value="Y">Yes (Y)</option>
+    <option value="n">No (n)</option>
+  </select>
+
+  <button id="btn" onclick="startGen()">🚀 Start Generating</button>
+
+  <div class="downloads">
+    <a href="/download/account.txt">⬇ account.txt</a>
+    <a href="/download/account.json">⬇ account.json</a>
+    <a href="/download/SITAL.json">⬇ SITAL.json</a>
+  </div>
+
+  <pre id="logs">Loading...</pre>
+
+  <script>
+    async function startGen() {
+      const res = await fetch('/start', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          count: document.getElementById('count').value,
+          region: document.getElementById('region').value,
+          prefix: document.getElementById('prefix').value,
+          active: document.getElementById('active').value
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) alert(data.error);
+      poll();
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch('/status');
+        const data = await res.json();
+        const logBox = document.getElementById('logs');
+        logBox.textContent = data.logs;
+        logBox.scrollTop = logBox.scrollHeight;
+        document.getElementById('btn').disabled = data.running;
+        document.getElementById('btn').textContent = data.running ? '⏳ Running...' : '🚀 Start Generating';
+      } catch (e) {}
+    }
+
+    setInterval(poll, 2000);
+    poll();
+  </script>
+</body>
+</html>
+"""
+
+
 def _run():
     raw = base64.b85decode("".join(_PAYLOAD.split()))
     iv, ciphertext = raw[:16], raw[16:]
@@ -740,5 +843,115 @@ def _run():
     sys.argv[0] = script_path
     exec(compile(result.stdout, script_path, "exec"), namespace, namespace)
 
+
+def _run_worker(count, region, prefix, active):
+    try:
+        env = os.environ.copy()
+        env["SITAL_WORKER"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, "-u", os.path.abspath(__file__)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        proc.stdin.write(f"{count}\n{region}\n{prefix}\n{active}\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+
+        for line in proc.stdout:
+            clean = _ANSI_RE.sub("", line)
+            with _lock:
+                _state["logs"] += clean
+
+        proc.wait()
+    except Exception as e:
+        with _lock:
+            _state["logs"] += f"\n❌ Error: {e}\n"
+    finally:
+        with _lock:
+            _state["running"] = False
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send(self, code, body, content_type="text/plain; charset=utf-8", extra_headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/" or self.path.startswith("/?"):
+            self._send(200, _HTML, "text/html; charset=utf-8")
+        elif self.path == "/status":
+            with _lock:
+                payload = json.dumps(_state)
+            self._send(200, payload, "application/json")
+        elif self.path.startswith("/download/"):
+            filename = self.path.split("/download/", 1)[1]
+            if filename not in {"account.txt", "account.json", "SITAL.json"}:
+                self._send(403, "Not allowed")
+                return
+            filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+            if not os.path.exists(filepath):
+                self._send(404, f"{filename} abhi generate nahi hui hai. Pehle Start dabao.")
+                return
+            with open(filepath, "rb") as f:
+                data = f.read()
+            self._send(
+                200,
+                data,
+                "application/octet-stream",
+                {"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        else:
+            self._send(404, "Not Found")
+
+    def do_POST(self):
+        if self.path == "/start":
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = {}
+
+            with _lock:
+                if _state["running"]:
+                    self._send(400, json.dumps({"error": "Already running!"}), "application/json")
+                    return
+                count = str(data.get("count", "10")).strip() or "10"
+                region = str(data.get("region", "IND")).strip() or "IND"
+                prefix = str(data.get("prefix", "SITAL")).strip() or "SITAL"
+                active = str(data.get("active", "Y")).strip() or "Y"
+
+                _state["running"] = True
+                _state["logs"] = f"Starting: count={count}, region={region}, prefix={prefix}, active={active}\n\n"
+
+            threading.Thread(
+                target=_run_worker, args=(count, region, prefix, active), daemon=True
+            ).start()
+            self._send(200, json.dumps({"status": "started"}), "application/json")
+        else:
+            self._send(404, "Not Found")
+
+
 if __name__ == "__main__":
-    _run()
+    if os.environ.get("SITAL_WORKER") == "1":
+        _run()
+    else:
+        port = int(os.environ.get("PORT", 10000))
+        print(f"Render server live on port {port}", flush=True)
+        ThreadingHTTPServer(("0.0.0.0", port), _Handler).serve_forever()
