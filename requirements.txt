@@ -1,6 +1,6 @@
-
 requests
 httpx
 pycryptodome
 urllib3
 flask
+psycopg2-binary
