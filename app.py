@@ -717,17 +717,44 @@ _PAYLOAD = (
     '2+k*RxunWTX&+!&Lvi(hZ`b4Ly~IT{V>Mpcl~Vs`'
 )
 
+import json
+import random
 import re
+import string
 import time
 import threading
 import requests
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
+try:
+    import psycopg2
+    import psycopg2.extras
+except ImportError:
+    psycopg2 = None
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_ACC_RE = re.compile(r"ACCOUNT\s*#(\d+)", re.IGNORECASE)
+
 _BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 _API = f"https://api.telegram.org/bot{_BOT_TOKEN}"
+_DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_ADMIN_IDS = {
+    int(x.strip())
+    for x in os.environ.get("ADMIN_ID", "").split(",")
+    if x.strip().isdigit()
+}
+
+_START_BALANCE = 2
+_REGIONS = ["IND", "BD", "SG", "ID", "ME", "PK"]
+_COUNTS = [1, 2, 5, 10, 20, 50]
+
 _LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
 _RUNNING = False
+_ACTIVE_PROC = None
+_STOP_FLAG = False
+_WAIT_STATE = {}  # chat_id -> action string
+_LOCAL_DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_db.json")
 
 
 def _run():
@@ -754,34 +781,390 @@ def _run():
     exec(compile(result.stdout, script_path, "exec"), namespace, namespace)
 
 
-def _send_msg(chat_id, text):
+# ─── DATABASE LAYER (SUPABASE POSTGRES + LOCAL JSON FALLBACK) ────────────────
+
+def _use_pg():
+    return bool(_DATABASE_URL and psycopg2 is not None)
+
+
+def _pg_conn():
+    url = _DATABASE_URL
+    if "sslmode=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}sslmode=require"
+    return psycopg2.connect(url, connect_timeout=10)
+
+
+def _load_local():
+    if os.path.exists(_LOCAL_DB_FILE):
+        try:
+            with open(_LOCAL_DB_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"users": {}, "codes": {}, "total_generated": 0}
+
+
+def _save_local(data):
+    with open(_LOCAL_DB_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def _init_db():
+    if not _use_pg():
+        print("DB: Using local JSON (set DATABASE_URL for Supabase)", flush=True)
+        return
     try:
-        requests.post(f"{_API}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=15)
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ff_users (
+                        user_id BIGINT PRIMARY KEY,
+                        name TEXT DEFAULT '',
+                        balance INTEGER DEFAULT 2,
+                        banned BOOLEAN DEFAULT FALSE,
+                        region TEXT DEFAULT 'IND',
+                        acc_count INTEGER DEFAULT 2,
+                        prefix TEXT DEFAULT 'FARUK',
+                        active_mode TEXT DEFAULT 'Y',
+                        total_gen INTEGER DEFAULT 0
+                    )
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ff_codes (
+                        code TEXT PRIMARY KEY,
+                        amount INTEGER NOT NULL,
+                        max_uses INTEGER NOT NULL,
+                        used_by TEXT DEFAULT '[]'
+                    )
+                """)
+            conn.commit()
+        print("DB: Supabase PostgreSQL connected & ready!", flush=True)
     except Exception as e:
-        print("sendMessage error:", e, flush=True)
+        print("DB init error:", e, flush=True)
 
 
-def _send_file(chat_id, filepath):
+def _get_user(uid, full_name=""):
+    with _DB_LOCK:
+        if _use_pg():
+            with _pg_conn() as conn:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO ff_users (user_id, name, balance)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        (uid, full_name[:60], _START_BALANCE),
+                    )
+                    if full_name:
+                        cur.execute(
+                            "UPDATE ff_users SET name = %s WHERE user_id = %s",
+                            (full_name[:60], uid),
+                        )
+                    cur.execute("SELECT * FROM ff_users WHERE user_id = %s", (uid,))
+                    row = cur.fetchone()
+                conn.commit()
+            return dict(row)
+        else:
+            db = _load_local()
+            key = str(uid)
+            if key not in db["users"]:
+                db["users"][key] = {
+                    "user_id": uid,
+                    "name": full_name[:60],
+                    "balance": _START_BALANCE,
+                    "banned": False,
+                    "region": "IND",
+                    "acc_count": 2,
+                    "prefix": "FARUK",
+                    "active_mode": "Y",
+                    "total_gen": 0,
+                }
+                _save_local(db)
+            elif full_name and db["users"][key].get("name") != full_name[:60]:
+                db["users"][key]["name"] = full_name[:60]
+                _save_local(db)
+            return dict(db["users"][key])
+
+
+def _update_user(uid, **fields):
+    if not fields:
+        return
+    with _DB_LOCK:
+        if _use_pg():
+            cols = ", ".join(f"{k} = %s" for k in fields)
+            vals = list(fields.values()) + [uid]
+            with _pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"UPDATE ff_users SET {cols} WHERE user_id = %s", vals)
+                conn.commit()
+        else:
+            db = _load_local()
+            key = str(uid)
+            if key in db["users"]:
+                db["users"][key].update(fields)
+                _save_local(db)
+
+
+def _add_balance(uid, delta):
+    u = _get_user(uid)
+    new_bal = max(0, int(u["balance"]) + int(delta))
+    _update_user(uid, balance=new_bal)
+    return new_bal
+
+
+def _get_all_users():
+    with _DB_LOCK:
+        if _use_pg():
+            with _pg_conn() as conn:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute("SELECT * FROM ff_users ORDER BY balance DESC")
+                    return [dict(r) for r in cur.fetchall()]
+        else:
+            db = _load_local()
+            return list(db["users"].values())
+
+
+def _create_code(amount, max_uses):
+    rand_part = "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    code = f"FARUK-{rand_part}"
+    with _DB_LOCK:
+        if _use_pg():
+            with _pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO ff_codes (code, amount, max_uses, used_by) VALUES (%s, %s, %s, '[]')",
+                        (code, amount, max_uses),
+                    )
+                conn.commit()
+        else:
+            db = _load_local()
+            db["codes"][code] = {"code": code, "amount": amount, "max_uses": max_uses, "used_by": []}
+            _save_local(db)
+    return code
+
+
+def _redeem_code(uid, code_text):
+    code_text = code_text.strip().upper()
+    with _DB_LOCK:
+        if _use_pg():
+            with _pg_conn() as conn:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute("SELECT * FROM ff_codes WHERE code = %s", (code_text,))
+                    row = cur.fetchone()
+                    if not row:
+                        return False, "❌ ɪɴᴠᴀʟɪᴅ ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ!"
+                    used_by = json.loads(row["used_by"] or "[]")
+                    if uid in used_by:
+                        return False, "⚠️ ᴀᴀᴘ ʏᴇ ᴄᴏᴅᴇ ᴘᴇʜʟᴇ ʜɪ ᴜꜱᴇ ᴋᴀʀ ᴄʜᴜᴋᴇ ʜᴏ!"
+                    if len(used_by) >= int(row["max_uses"]):
+                        return False, "❌ ʏᴇ ᴄᴏᴅᴇ ᴇxᴘɪʀᴇ (ʟɪᴍɪᴛ ꜰᴜʟʟ) ʜᴏ ɢᴀʏᴀ ʜᴀɪ!"
+                    used_by.append(uid)
+                    cur.execute(
+                        "UPDATE ff_codes SET used_by = %s WHERE code = %s",
+                        (json.dumps(used_by), code_text),
+                    )
+                    cur.execute(
+                        "UPDATE ff_users SET balance = balance + %s WHERE user_id = %s RETURNING balance",
+                        (int(row["amount"]), uid),
+                    )
+                    new_bal = cur.fetchone()["balance"]
+                conn.commit()
+            return True, (int(row["amount"]), new_bal)
+        else:
+            db = _load_local()
+            row = db["codes"].get(code_text)
+            if not row:
+                return False, "❌ ɪɴᴠᴀʟɪᴅ ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ!"
+            used_by = row.get("used_by", [])
+            if uid in used_by:
+                return False, "⚠️ ᴀᴀᴘ ʏᴇ ᴄᴏᴅᴇ ᴘᴇʜʟᴇ ʜɪ ᴜꜱᴇ ᴋᴀʀ ᴄʜᴜᴋᴇ ʜᴏ!"
+            if len(used_by) >= int(row["max_uses"]):
+                return False, "❌ ʏᴇ ᴄᴏᴅᴇ ᴇxᴘɪʀᴇ (ʟɪᴍɪᴛ ꜰᴜʟʟ) ʜᴏ ɢᴀʏᴀ ʜᴀɪ!"
+            used_by.append(uid)
+            row["used_by"] = used_by
+            key = str(uid)
+            db["users"][key]["balance"] = int(db["users"][key]["balance"]) + int(row["amount"])
+            new_bal = db["users"][key]["balance"]
+            _save_local(db)
+            return True, (int(row["amount"]), new_bal)
+
+
+# ─── TELEGRAM API HELPERS ────────────────────────────────────────────────────
+
+def _tg(method, payload=None, files=None, timeout=20):
+    try:
+        if files:
+            r = requests.post(f"{_API}/{method}", data=payload, files=files, timeout=timeout)
+        else:
+            r = requests.post(f"{_API}/{method}", json=payload, timeout=timeout)
+        return r.json()
+    except Exception as e:
+        print(f"{method} error:", e, flush=True)
+        return {}
+
+
+def _send_msg(chat_id, text, reply_markup=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    res = _tg("sendMessage", payload)
+    return (res.get("result") or {}).get("message_id")
+
+
+def _edit_msg(chat_id, msg_id, text):
+    _tg("editMessageText", {
+        "chat_id": chat_id,
+        "message_id": msg_id,
+        "text": text,
+        "parse_mode": "HTML",
+    })
+
+
+def _send_file(chat_id, filepath, caption=""):
     try:
         with open(filepath, "rb") as f:
-            requests.post(
-                f"{_API}/sendDocument",
-                data={"chat_id": chat_id},
+            _tg(
+                "sendDocument",
+                payload={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"},
                 files={"document": (os.path.basename(filepath), f)},
-                timeout=30,
+                timeout=35,
             )
     except Exception as e:
         print("sendDocument error:", e, flush=True)
 
 
-def _generate_job(chat_id, count, region, prefix, active):
-    global _RUNNING
+# ─── COLORED REPLY KEYBOARDS (BOMBER BOT STYLE) ──────────────────────────────
+
+def _btn(text, style="primary"):
+    return {"text": text, "style": style}
+
+
+def _kb(rows):
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
+def _main_kb(u, is_admin=False):
+    act_lbl = "♻️ ᴀᴄᴛɪᴠᴇ: ᴏɴ" if u["active_mode"] == "Y" else "♻️ ᴀᴄᴛɪᴠᴇ: ᴏꜰꜰ"
+    act_style = "success" if u["active_mode"] == "Y" else "danger"
+    rows = [
+        [_btn("🚀 ꜱᴛᴀʀᴛ ɢᴇɴᴇʀᴀᴛᴇ", "success")],
+        [_btn(f"🌍 ʀᴇɢɪᴏɴ ({u['region']})", "primary"), _btn(f"🔢 ᴄᴏᴜɴᴛ ({u['acc_count']})", "primary")],
+        [_btn("✏️ ꜱᴇᴛ ɴᴀᴍᴇ", "primary"), _btn(act_lbl, act_style)],
+        [_btn(f"💰 ʙᴀʟᴀɴᴄᴇ ({u['balance']})", "primary"), _btn("🎁 ʀᴇᴅᴇᴇᴍ", "success")],
+    ]
+    if is_admin:
+        rows.append([_btn("👑 ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ", "danger")])
+    return _kb(rows)
+
+
+def _admin_kb():
+    return _kb([
+        [_btn("👥 ᴜꜱᴇʀꜱ", "primary"), _btn("📊 ɢʟᴏʙᴀʟ ꜱᴛᴀᴛꜱ", "primary")],
+        [_btn("📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ", "success"), _btn("🛑 ꜱᴛᴏᴘ ᴀʟʟ", "danger")],
+        [_btn("➕ ᴀᴅᴅ ʙᴀʟᴀɴᴄᴇ", "success"), _btn("➖ ᴄᴜᴛ ʙᴀʟᴀɴᴄᴇ", "danger")],
+        [_btn("🚫 ʙᴀɴ ᴜꜱᴇʀ", "danger"), _btn("✅ ᴜɴʙᴀɴ ᴜꜱᴇʀ", "success")],
+        [_btn("🎟️ ɢᴇɴ ᴄᴏᴅᴇ", "success")],
+        [_btn("🏠 ᴍᴀɪɴ ᴍᴇɴᴜ", "primary")],
+    ])
+
+
+def _region_kb(current):
+    rows = []
+    row = []
+    for r in _REGIONS:
+        st = "success" if r == current else "primary"
+        lbl = f"✅ {r}" if r == current else f"🌍 {r}"
+        row.append(_btn(lbl, st))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("🏠 ᴍᴀɪɴ ᴍᴇɴᴜ", "danger")])
+    return _kb(rows)
+
+
+def _count_kb(current):
+    rows = []
+    row = []
+    for c in _COUNTS:
+        st = "success" if c == int(current) else "primary"
+        lbl = f"✅ {c}" if c == int(current) else f"🔢 {c}"
+        row.append(_btn(lbl, st))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("✏️ ᴄᴜꜱᴛᴏᴍ ᴄᴏᴜɴᴛ", "success"), _btn("🏠 ᴍᴀɪɴ ᴍᴇɴᴜ", "danger")])
+    return _kb(rows)
+
+
+def _main_text(u):
+    status = "🟡 ʙᴜꜱʏ (ʀᴜɴɴɪɴɢ)" if _RUNNING else "🟢 ʀᴇᴀᴅʏ"
+    act_txt = "ᴏɴ ✅" if u["active_mode"] == "Y" else "ᴏꜰꜰ ❌"
+    return (
+        "<b>⚡ ꜰᴀʀᴜᴋ ✘ ɢᴜᴇꜱᴛ ɢᴇɴ ᴏʙ56</b>\n"
+        "<blockquote>"
+        f"🌍 <b>ʀᴇɢɪᴏɴ :</b> <code>{u['region']}</code>\n"
+        f"🔢 <b>ᴄᴏᴜɴᴛ  :</b> <code>{u['acc_count']}</code>\n"
+        f"✏️ <b>ɴᴀᴍᴇ   :</b> <code>{u['prefix']}</code>\n"
+        f"♻️ <b>ᴀᴄᴛɪᴠᴇ :</b> <code>{act_txt}</code>\n"
+        f"💰 <b>ʙᴀʟᴀɴᴄᴇ:</b> <code>{u['balance']} ᴄʀᴇᴅɪᴛꜱ</code>\n"
+        f"⚡ <b>ꜱᴛᴀᴛᴜꜱ :</b> {status}"
+        "</blockquote>\n"
+        "<i>ɴɪᴄʜᴇ ʙᴜᴛᴛᴏɴꜱ ꜱᴇ ꜱᴇᴛᴛɪɴɢꜱ ᴄʜᴏᴏꜱᴇ ᴋᴀʀᴋᴇ ꜱᴛᴀʀᴛ ᴅᴀʙᴀᴏ.</i>"
+    )
+
+
+def _progress_bar(done, total, length=10):
+    total = max(1, int(total))
+    filled = max(0, min(length, int((done / total) * length)))
+    pct = int((done / total) * 100)
+    return f"[{'█' * filled}{'░' * (length - filled)}] {pct}%"
+
+
+# ─── ACCOUNT GENERATION WORKER ───────────────────────────────────────────────
+
+def _generate_job(chat_id, uid, u, is_admin):
+    global _RUNNING, _ACTIVE_PROC, _STOP_FLAG
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    try:
-        _send_msg(
-            chat_id,
-            f"🚀 Generating {count} account(s)...\nRegion: {region} | Prefix: {prefix} | Active: {active}",
+    count = int(u["acc_count"])
+    region = u["region"]
+    prefix = u["prefix"]
+    active = u["active_mode"]
+
+    for fname in ("account.txt", "account.json", "SITAL.json"):
+        fpath = os.path.join(base_dir, fname)
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except Exception:
+                pass
+
+    def _card(done, note):
+        return (
+            "<b>⚡ ꜰᴀʀᴜᴋ ✘ ɢᴜᴇꜱᴛ ɢᴇɴ ᴏʙ56</b>\n"
+            "<blockquote>"
+            f"⚡ <b>ꜱᴛᴀᴛᴜꜱ :</b> <code>{note}</code>\n"
+            f"🌍 <b>ʀᴇɢɪᴏɴ :</b> <code>{region}</code>\n"
+            f"✏️ <b>ɴᴀᴍᴇ   :</b> <code>{prefix}</code>\n"
+            f"📦 <b>ᴅᴏɴᴇ   :</b> <code>{done}/{count}</code>\n"
+            f"📊 <code>{_progress_bar(done, count)}</code>"
+            "</blockquote>"
         )
+
+    msg_id = _send_msg(chat_id, _card(0, "ꜱᴛᴀʀᴛɪɴɢ ᴇɴɢɪɴᴇ..."))
+    done_cnt = 0
+    output = []
+
+    try:
         env = os.environ.copy()
         env["SITAL_WORKER"] = "1"
         proc = subprocess.Popen(
@@ -794,46 +1177,88 @@ def _generate_job(chat_id, count, region, prefix, active):
             errors="replace",
             env=env,
         )
+        with _LOCK:
+            _ACTIVE_PROC = proc
+            _STOP_FLAG = False
+
         proc.stdin.write(f"{count}\n{region}\n{prefix}\n{active}\n")
         proc.stdin.flush()
         proc.stdin.close()
 
-        output = []
+        last_edit = 0.0
         for line in proc.stdout:
-            output.append(_ANSI_RE.sub("", line))
+            clean = _ANSI_RE.sub("", line)
+            output.append(clean)
+            m = _ACC_RE.search(clean)
+            if m:
+                num = int(m.group(1))
+                if num > done_cnt:
+                    done_cnt = num
+                    now = time.time()
+                    if msg_id and (now - last_edit >= 1.5 or done_cnt >= count):
+                        _edit_msg(chat_id, msg_id, _card(done_cnt, "ɢᴇɴᴇʀᴀᴛɪɴɢ..."))
+                        last_edit = now
+
         proc.wait()
 
+        if done_cnt > 0:
+            cur_u = _get_user(uid)
+            new_total = int(cur_u.get("total_gen", 0)) + done_cnt
+            new_bal = max(0, int(cur_u["balance"]) - done_cnt)
+            _update_user(uid, balance=new_bal, total_gen=new_total)
+
         sent_any = False
-        for fname in ("account.txt", "account.json", "SITAL.json"):
+        for fname in ("account.txt", "account.json"):
             fpath = os.path.join(base_dir, fname)
-            if os.path.exists(fpath):
-                _send_file(chat_id, fpath)
+            if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+                _send_file(
+                    chat_id,
+                    fpath,
+                    f"<b>⚡ ꜰᴀʀᴜᴋ ✘ ɢᴜᴇꜱᴛ ɢᴇɴ</b>\n📁 <code>{fname}</code> | 🌍 <code>{region}</code> | 📦 <code>{done_cnt}/{count}</code>",
+                )
                 sent_any = True
 
-        if sent_any:
-            _send_msg(chat_id, "✅ Done! Saari files upar bhej di hain.")
+        u_latest = _get_user(uid)
+        if _STOP_FLAG:
+            if msg_id:
+                _edit_msg(chat_id, msg_id, _card(done_cnt, "ꜱᴛᴏᴘᴘᴇᴅ ʙʏ ᴀᴅᴍɪɴ 🛑"))
+        elif sent_any:
+            if msg_id:
+                _edit_msg(chat_id, msg_id, _card(done_cnt, "ᴄᴏᴍᴘʟᴇᴛᴇᴅ ✅"))
         else:
-            tail = "".join(output[-15:]) or "No output"
-            _send_msg(chat_id, f"⚠️ Files generate nahi hui.\n\nLogs:\n{tail[-3000:]}")
+            tail = "".join(output[-10:]) or "No output"
+            if msg_id:
+                _edit_msg(chat_id, msg_id, f"<b>⚠️ ꜰᴀɪʟᴇᴅ</b>\n<pre>{tail[-2000:]}</pre>")
+
+        _send_msg(
+            chat_id,
+            f"💰 <b>ʀᴇᴍᴀɪɴɪɴɢ ʙᴀʟᴀɴᴄᴇ :</b> <code>{u_latest['balance']} ᴄʀᴇᴅɪᴛꜱ</code>",
+            _main_kb(u_latest, is_admin),
+        )
     except Exception as e:
-        _send_msg(chat_id, f"❌ Error: {e}")
+        _send_msg(chat_id, f"❌ <b>ᴇʀʀᴏʀ :</b> <code>{e}</code>", _main_kb(_get_user(uid), is_admin))
     finally:
         with _LOCK:
+            _ACTIVE_PROC = None
             _RUNNING = False
+            _STOP_FLAG = False
 
+
+# ─── BOT POLLING LOOP ────────────────────────────────────────────────────────
 
 def _bot_loop():
-    global _RUNNING
+    global _RUNNING, _ACTIVE_PROC, _STOP_FLAG
     if not _BOT_TOKEN:
-        print("ERROR: BOT_TOKEN environment variable missing!", flush=True)
+        print("ERROR: BOT_TOKEN missing!", flush=True)
         return
 
+    _init_db()
     try:
         requests.get(f"{_API}/deleteWebhook", timeout=10)
     except Exception:
         pass
 
-    print("Telegram bot polling started...", flush=True)
+    print("Bot polling started...", flush=True)
     offset = 0
     while True:
         try:
@@ -842,64 +1267,39 @@ def _bot_loop():
                 params={"timeout": 25, "offset": offset},
                 timeout=35,
             ).json()
+
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
                 text = (msg.get("text") or "").strip()
                 chat_id = (msg.get("chat") or {}).get("id")
-                if not chat_id or not text:
+                from_u = msg.get("from") or {}
+                uid = from_u.get("id")
+                full_name = f"{from_u.get('first_name', '')} {from_u.get('last_name', '')}".strip()
+
+                if not chat_id or not uid or not text:
                     continue
 
-                if text.startswith("/start"):
-                    _send_msg(
-                        chat_id,
-                        "⚡ SITAL GUEST GEN OB56 ⚡\n\n"
-                        "Account generate karne ke liye bhejo:\n"
-                        "/gen 10 IND SITAL Y\n\n"
-                        "Format: /gen <count> <region> <prefix> <active Y/n>\n"
-                        "Regions: IND, BD, SG, ID, ME, PK",
-                    )
-                elif text.startswith("/gen"):
-                    parts = text.split()
-                    count = parts[1] if len(parts) > 1 else "10"
-                    region = parts[2].upper() if len(parts) > 2 else "IND"
-                    prefix = parts[3] if len(parts) > 3 else "SITAL"
-                    active = parts[4] if len(parts) > 4 else "Y"
+                is_admin = uid in _ADMIN_IDS
+                u = _get_user(uid, full_name)
 
-                    with _LOCK:
-                        if _RUNNING:
-                            _send_msg(chat_id, "⏳ Ek generation pehle se chal rahi hai, thoda wait karo.")
-                            continue
-                        _RUNNING = True
+                if u.get("banned") and not is_admin:
+                    _send_msg(chat_id, "🚫 <b>ᴀᴀᴘ ɪꜱ ʙᴏᴛ ꜱᴇ ʙᴀɴ ʜᴀɪɴ.</b>")
+                    continue
 
-                    threading.Thread(
-                        target=_generate_job,
-                        args=(chat_id, count, region, prefix, active),
-                        daemon=True,
-                    ).start()
-        except Exception as e:
-            print("Polling error:", e, flush=True)
-            time.sleep(3)
+                # Cancel / Start / Main Menu
+                if text in ("/start", "/cancel", "🏠 ᴍᴀɪɴ ᴍᴇɴᴜ"):
+                    _WAIT_STATE.pop(chat_id, None)
+                    _send_msg(chat_id, _main_text(u), _main_kb(u, is_admin))
+                    continue
 
+                # Handle pending text inputs
+                wait = _WAIT_STATE.get(chat_id)
+                if wait:
+                    _WAIT_STATE.pop(chat_id, None)
 
-class _HealthHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
-
-    def do_GET(self):
-        body = b"Bot is running!"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
-if __name__ == "__main__":
-    if os.environ.get("SITAL_WORKER") == "1":
-        _run()
-    else:
-        threading.Thread(target=_bot_loop, daemon=True).start()
-        port = int(os.environ.get("PORT", 10000))
-        print(f"Render keep-alive server live on port {port}", flush=True)
-        ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler).serve_forever()
+                    if wait == "set_name":
+                        clean = re.sub(r"\s+", "", text)[:12] or "FARUK"
+                        _update_user(uid, prefix=clean)
+                        u = _get_user(uid)
+                        _send_msg(chat_id, f"✅ 
