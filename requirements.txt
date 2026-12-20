@@ -3,3 +3,4 @@ requests
 httpx
 pycryptodome
 urllib3
+flask
