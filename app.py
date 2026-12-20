@@ -1302,4 +1302,265 @@ def _bot_loop():
                         clean = re.sub(r"\s+", "", text)[:12] or "FARUK"
                         _update_user(uid, prefix=clean)
                         u = _get_user(uid)
-                        _send_msg(chat_id, f"✅ 
+                                                _send_msg(chat_id, f"✅ <b>ɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ :</b> <code>{clean}</code>\n\n" + _main_text(u), _main_kb(u, is_admin))
+
+                    elif wait == "custom_count":
+                        if not text.isdigit() or not (1 <= int(text) <= 100):
+                            _send_msg(chat_id, "❌ 1 ꜱᴇ 100 ᴋᴇ ʙᴇᴇᴄʜ ɴᴜᴍʙᴇʀ ʙʜᴇᴊᴏ.", _main_kb(u, is_admin))
+                        else:
+                            _update_user(uid, acc_count=int(text))
+                            u = _get_user(uid)
+                            _send_msg(chat_id, _main_text(u), _main_kb(u, is_admin))
+
+                    elif wait == "redeem":
+                        ok, res = _redeem_code(uid, text)
+                        u = _get_user(uid)
+                        if ok:
+                            amt, new_bal = res
+                            _send_msg(
+                                chat_id,
+                                "<b>🎁 ʀᴇᴅᴇᴇᴍ ꜱᴜᴄᴄᴇꜱꜱ!</b>\n"
+                                "<blockquote>"
+                                f"💰 <b>ᴀᴅᴅᴇᴅ :</b> <code>+{amt}</code>\n"
+                                f"💳 <b>ɴᴇᴡ ʙᴀʟᴀɴᴄᴇ :</b> <code>{new_bal}</code>"
+                                "</blockquote>",
+                                _main_kb(u, is_admin),
+                            )
+                        else:
+                            _send_msg(chat_id, f"<b>{res}</b>", _main_kb(u, is_admin))
+
+                    elif wait == "gen_code" and is_admin:
+                        parts = text.split()
+                        if not parts or not parts[0].isdigit():
+                            _send_msg(chat_id, "❌ ꜰᴏʀᴍᴀᴛ: <code>10</code> ʏᴀ <code>10 5</code>", _admin_kb())
+                        else:
+                            amt = int(parts[0])
+                            uses = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+                            code = _create_code(amt, uses)
+                            _send_msg(
+                                chat_id,
+                                "<b>🎟️ ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ ᴄʀᴇᴀᴛᴇᴅ!</b>\n"
+                                "<blockquote>"
+                                f"🔑 <b>ᴄᴏᴅᴇ :</b> <code>{code}</code>\n"
+                                f"💰 <b>ᴀᴍᴏᴜɴᴛ :</b> <code>+{amt}</code>\n"
+                                f"👥 <b>ᴜꜱᴇꜱ :</b> <code>{uses}</code>"
+                                "</blockquote>",
+                                _admin_kb(),
+                            )
+
+                    elif wait in ("add_bal", "cut_bal") and is_admin:
+                        parts = text.split()
+                        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                            _send_msg(chat_id, "❌ ꜰᴏʀᴍᴀᴛ: <code>USER_ID AMOUNT</code>", _admin_kb())
+                        else:
+                            tid, amt = int(parts[0]), int(parts[1])
+                            delta = amt if wait == "add_bal" else -amt
+                            new_bal = _add_balance(tid, delta)
+                            _send_msg(
+                                chat_id,
+                                f"✅ <b>ᴜꜱᴇʀ</b> <code>{tid}</code>\n💰 <b>ɴᴇᴡ ʙᴀʟᴀɴᴄᴇ :</b> <code>{new_bal}</code>",
+                                _admin_kb(),
+                            )
+
+                    elif wait in ("ban_user", "unban_user") and is_admin:
+                        if not text.isdigit():
+                            _send_msg(chat_id, "❌ ꜱᴀʜɪ ɴᴜᴍᴇʀɪᴄ ᴜꜱᴇʀ ɪᴅ ʙʜᴇᴊᴏ.", _admin_kb())
+                        else:
+                            tid = int(text)
+                            _get_user(tid)
+                            flag = wait == "ban_user"
+                            _update_user(tid, banned=flag)
+                            lbl = "🚫 ʙᴀɴɴᴇᴅ" if flag else "✅ ᴜɴʙᴀɴɴᴇᴅ"
+                            _send_msg(chat_id, f"{lbl}: <code>{tid}</code>", _admin_kb())
+
+                    elif wait == "broadcast" and is_admin:
+                        users = _get_all_users()
+                        sent = 0
+                        for usr in users:
+                            res = _tg("sendMessage", {
+                                "chat_id": usr["user_id"],
+                                "text": f"<b>📢 ᴀɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ</b>\n<blockquote>{text}</blockquote>",
+                                "parse_mode": "HTML",
+                            })
+                            if res.get("ok"):
+                                sent += 1
+                        _send_msg(chat_id, f"📢 <b>ʙʀᴏᴀᴅᴄᴀꜱᴛ ᴅᴏɴᴇ!</b>\n✅ ꜱᴇɴᴛ: <code>{sent}/{len(users)}</code>", _admin_kb())
+                    continue
+
+                # ─── USER BUTTON HANDLERS ────────────────────────────────────
+
+                if text == "🚀 ꜱᴛᴀʀᴛ ɢᴇɴᴇʀᴀᴛᴇ":
+                    need = int(u["acc_count"])
+                    if int(u["balance"]) < need:
+                        _send_msg(
+                            chat_id,
+                            "<b>❌ ɪɴꜱᴜꜰꜰɪᴄɪᴇɴᴛ ʙᴀʟᴀɴᴄᴇ!</b>\n"
+                            "<blockquote>"
+                            f"💰 <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ :</b> <code>{u['balance']}</code>\n"
+                            f"🔢 <b>ɴᴇᴇᴅᴇᴅ :</b> <code>{need}</code>"
+                            "</blockquote>\n"
+                            "<i>🎁 ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ ᴜꜱᴇ ᴋᴀʀᴏ ʏᴀ ᴄᴏᴜɴᴛ ᴋᴀᴍ ᴋᴀʀᴏ.</i>",
+                            _main_kb(u, is_admin),
+                        )
+                        continue
+                    with _LOCK:
+                        if _RUNNING:
+                            _send_msg(chat_id, "⏳ <b>ᴇᴋ ʙᴀᴛᴄʜ ᴘᴇʜʟᴇ ꜱᴇ ᴄʜᴀʟ ʀᴀʜᴀ ʜᴀɪ, ᴛʜᴏᴅᴀ ᴡᴀɪᴛ ᴋᴀʀᴏ.</b>", _main_kb(u, is_admin))
+                            continue
+                        _RUNNING = True
+                    threading.Thread(
+                        target=_generate_job,
+                        args=(chat_id, uid, dict(u), is_admin),
+                        daemon=True,
+                    ).start()
+
+                elif text.startswith("🌍 ʀᴇɢɪᴏɴ"):
+                    _send_msg(chat_id, "<b>🌍 ꜱᴇʟᴇᴄᴛ ʀᴇɢɪᴏɴ</b>\n<i>ɴɪᴄʜᴇ ꜱᴇ ᴀᴘɴᴀ ꜱᴇʀᴠᴇʀ ᴄʜᴏᴏꜱᴇ ᴋᴀʀᴏ:</i>", _region_kb(u["region"]))
+
+                elif any(text.endswith(f" {reg}") for reg in _REGIONS):
+                    chosen = text.split()[-1]
+                    _update_user(uid, region=chosen)
+                    u = _get_user(uid)
+                    _send_msg(chat_id, _main_text(u), _main_kb(u, is_admin))
+
+                elif text.startswith("🔢 ᴄᴏᴜɴᴛ"):
+                    _send_msg(chat_id, "<b>🔢 ꜱᴇʟᴇᴄᴛ ᴄᴏᴜɴᴛ</b>\n<i>1 ᴀᴄᴄᴏᴜɴᴛ = 1 ᴄʀᴇᴅɪᴛ:</i>", _count_kb(u["acc_count"]))
+
+                elif any(text.endswith(f" {c}") for c in _COUNTS):
+                    chosen = int(text.split()[-1])
+                    _update_user(uid, acc_count=chosen)
+                    u = _get_user(uid)
+                    _send_msg(chat_id, _main_text(u), _main_kb(u, is_admin))
+
+                elif text == "✏️ ᴄᴜꜱᴛᴏᴍ ᴄᴏᴜɴᴛ":
+                    _WAIT_STATE[chat_id] = "custom_count"
+                    _send_msg(chat_id, "<b>✏️ ᴄᴜꜱᴛᴏᴍ ᴄᴏᴜɴᴛ</b>\n<blockquote>1 ꜱᴇ 100 ᴋᴇ ʙᴇᴇᴄʜ ɴᴜᴍʙᴇʀ ʙʜᴇᴊᴏ\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text == "✏️ ꜱᴇᴛ ɴᴀᴍᴇ":
+                    _WAIT_STATE[chat_id] = "set_name"
+                    _send_msg(chat_id, "<b>✏️ ꜱᴇᴛ ᴀᴄᴄᴏᴜɴᴛ ɴᴀᴍᴇ</b>\n<blockquote>ᴀᴘɴᴀ ɴᴀᴍᴇ ᴘʀᴇꜰɪx ʙʜᴇᴊᴏ (ᴇ.ɢ. <code>FARUK</code>)\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text.startswith("♻️ ᴀᴄᴛɪᴠᴇ:"):
+                    new_act = "n" if u["active_mode"] == "Y" else "Y"
+                    _update_user(uid, active_mode=new_act)
+                    u = _get_user(uid)
+                    _send_msg(chat_id, _main_text(u), _main_kb(u, is_admin))
+
+                elif text.startswith("💰 ʙᴀʟᴀɴᴄᴇ"):
+                    _send_msg(
+                        chat_id,
+                        "<b>💰 ʏᴏᴜʀ ᴡᴀʟʟᴇᴛ</b>\n"
+                        "<blockquote>"
+                        f"🆔 <b>ᴜꜱᴇʀ ɪᴅ :</b> <code>{uid}</code>\n"
+                        f"💳 <b>ʙᴀʟᴀɴᴄᴇ :</b> <code>{u['balance']} ᴄʀᴇᴅɪᴛꜱ</code>\n"
+                        f"📦 <b>ᴛᴏᴛᴀʟ ɢᴇɴ :</b> <code>{u['total_gen']} ᴀᴄᴄᴏᴜɴᴛꜱ</code>"
+                        "</blockquote>",
+                        _main_kb(u, is_admin),
+                    )
+
+                elif text == "🎁 ʀᴇᴅᴇᴇᴍ":
+                    _WAIT_STATE[chat_id] = "redeem"
+                    _send_msg(chat_id, "<b>🎁 ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ</b>\n<blockquote>ᴀᴘɴᴀ ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ ʙʜᴇᴊᴏ (ᴇ.ɢ. <code>FARUK-XXXXXX</code>)\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                # ─── ADMIN PANEL HANDLERS ────────────────────────────────────
+
+                elif text == "👑 ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ" and is_admin:
+                    _send_msg(chat_id, "<b>👑 ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ</b>\n<i>ꜱᴇʟᴇᴄᴛ ᴀɴʏ ᴀᴅᴍɪɴ ᴀᴄᴛɪᴏɴ ꜰʀᴏᴍ ʙᴇʟᴏᴡ:</i>", _admin_kb())
+
+                elif text == "👥 ᴜꜱᴇʀꜱ" and is_admin:
+                    users = _get_all_users()
+                    lines = [
+                        f"• <code>{x['user_id']}</code> | {x.get('name') or 'User'} | 💰 {x['balance']}"
+                        for x in users[:25]
+                    ]
+                    body = "\n".join(lines) or "No users yet"
+                    _send_msg(chat_id, f"<b>👥 ᴛᴏᴘ ᴜꜱᴇʀꜱ ({len(users)})</b>\n<blockquote>{body}</blockquote>", _admin_kb())
+
+                elif text == "📊 ɢʟᴏʙᴀʟ ꜱᴛᴀᴛꜱ" and is_admin:
+                    users = _get_all_users()
+                    tot_gen = sum(int(x.get("total_gen", 0)) for x in users)
+                    tot_bal = sum(int(x.get("balance", 0)) for x in users)
+                    banned = sum(1 for x in users if x.get("banned"))
+                    db_mode = "Supabase PostgreSQL ✅" if _use_pg() else "Local JSON ⚠️"
+                    _send_msg(
+                        chat_id,
+                        "<b>📊 ɢʟᴏʙᴀʟ ꜱᴛᴀᴛꜱ</b>\n"
+                        "<blockquote>"
+                        f"👥 <b>ᴛᴏᴛᴀʟ ᴜꜱᴇʀꜱ :</b> <code>{len(users)}</code>\n"
+                        f"🚫 <b>ʙᴀɴɴᴇᴅ :</b> <code>{banned}</code>\n"
+                        f"📦 <b>ᴛᴏᴛᴀʟ ɢᴇɴᴇʀᴀᴛᴇᴅ :</b> <code>{tot_gen}</code>\n"
+                        f"💰 <b>ᴛᴏᴛᴀʟ ᴄʀᴇᴅɪᴛꜱ :</b> <code>{tot_bal}</code>\n"
+                        f"🗄️ <b>ᴅᴀᴛᴀʙᴀꜱᴇ :</b> <code>{db_mode}</code>"
+                        "</blockquote>",
+                        _admin_kb(),
+                    )
+
+                elif text == "🎟️ ɢᴇɴ ᴄᴏᴅᴇ" and is_admin:
+                    _WAIT_STATE[chat_id] = "gen_code"
+                    _send_msg(
+                        chat_id,
+                        "<b>🎟️ ɢᴇɴᴇʀᴀᴛᴇ ʀᴇᴅᴇᴇᴍ ᴄᴏᴅᴇ</b>\n"
+                        "<blockquote>"
+                        "ꜱᴇɴᴅ ᴀᴍᴏᴜɴᴛ ᴏʀ ᴀᴍᴏᴜɴᴛ + ᴜꜱᴇꜱ\n"
+                        "📌 ᴇxᴀᴍᴘʟᴇ: <code>10</code>\n"
+                        "📌 ᴇxᴀᴍᴘʟᴇ: <code>10 5</code>\n"
+                        "ᴄᴀɴᴄᴇʟ: /cancel"
+                        "</blockquote>",
+                    )
+
+                elif text == "➕ ᴀᴅᴅ ʙᴀʟᴀɴᴄᴇ" and is_admin:
+                    _WAIT_STATE[chat_id] = "add_bal"
+                    _send_msg(chat_id, "<b>➕ ᴀᴅᴅ ʙᴀʟᴀɴᴄᴇ</b>\n<blockquote>ꜱᴇɴᴅ: <code>USER_ID AMOUNT</code>\nᴇxᴀᴍᴘʟᴇ: <code>123456789 20</code>\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text == "➖ ᴄᴜᴛ ʙᴀʟᴀɴᴄᴇ" and is_admin:
+                    _WAIT_STATE[chat_id] = "cut_bal"
+                    _send_msg(chat_id, "<b>➖ ᴄᴜᴛ ʙᴀʟᴀɴᴄᴇ</b>\n<blockquote>ꜱᴇɴᴅ: <code>USER_ID AMOUNT</code>\nᴇxᴀᴍᴘʟᴇ: <code>123456789 5</code>\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text == "🚫 ʙᴀɴ ᴜꜱᴇʀ" and is_admin:
+                    _WAIT_STATE[chat_id] = "ban_user"
+                    _send_msg(chat_id, "<b>🚫 ʙᴀɴ ᴜꜱᴇʀ</b>\n<blockquote>ᴜꜱᴇʀ ᴋɪ ɴᴜᴍᴇʀɪᴄ ɪᴅ ʙʜᴇᴊᴏ\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text == "✅ ᴜɴʙᴀɴ ᴜꜱᴇʀ" and is_admin:
+                    _WAIT_STATE[chat_id] = "unban_user"
+                    _send_msg(chat_id, "<b>✅ ᴜɴʙᴀɴ ᴜꜱᴇʀ</b>\n<blockquote>ᴜꜱᴇʀ ᴋɪ ɴᴜᴍᴇʀɪᴄ ɪᴅ ʙʜᴇᴊᴏ\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text == "📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ" and is_admin:
+                    _WAIT_STATE[chat_id] = "broadcast"
+                    _send_msg(chat_id, "<b>📢 ʙʀᴏᴀᴅᴄᴀꜱᴛ</b>\n<blockquote>ᴊᴏ ᴍᴇꜱꜱᴀɢᴇ ꜱᴀʙᴋᴏ ʙʜᴇᴊɴᴀ ʜᴀɪ ᴡᴏ ʟɪᴋʜᴏ\nᴄᴀɴᴄᴇʟ: /cancel</blockquote>")
+
+                elif text == "🛑 ꜱᴛᴏᴘ ᴀʟʟ" and is_admin:
+                    with _LOCK:
+                        if _ACTIVE_PROC and _ACTIVE_PROC.poll() is None:
+                            _STOP_FLAG = True
+                            _ACTIVE_PROC.terminate()
+                            _send_msg(chat_id, "🛑 <b>ʀᴜɴɴɪɴɢ ɢᴇɴᴇʀᴀᴛɪᴏɴ ꜱᴛᴏᴘ ᴋᴀʀ ᴅɪ ɢᴀʏɪ ʜᴀɪ!</b>", _admin_kb())
+                        else:
+                            _send_msg(chat_id, "ℹ️ <b>ᴀʙʜɪ ᴋᴏɪ ɢᴇɴᴇʀᴀᴛɪᴏɴ ɴᴀʜɪ ᴄʜᴀʟ ʀᴀʜɪ.</b>", _admin_kb())
+
+        except Exception as e:
+            print("Polling error:", e, flush=True)
+            time.sleep(3)
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        body = b"Bot is running!"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    if os.environ.get("SITAL_WORKER") == "1":
+        _run()
+    else:
+        threading.Thread(target=_bot_loop, daemon=True).start()
+        port = int(os.environ.get("PORT", 10000))
+        print(f"Render keep-alive server live on port {port}", flush=True)
+        ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler).serve_forever()
+ 
