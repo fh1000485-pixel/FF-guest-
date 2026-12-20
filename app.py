@@ -717,107 +717,17 @@ _PAYLOAD = (
     '2+k*RxunWTX&+!&Lvi(hZ`b4Ly~IT{V>Mpcl~Vs`'
 )
 
-import json
 import re
+import time
 import threading
+import requests
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
-
-_state = {
-    "running": False,
-    "logs": "Ready. Settings select karke Start dabao.\n",
-}
-_lock = threading.Lock()
-
-_HTML = """<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SITAL Guest Gen OB56</title>
-  <style>
-    body { background: #0d1117; color: #e6edf3; font-family: sans-serif; padding: 16px; max-width: 600px; margin: auto; }
-    h2 { color: #58a6ff; text-align: center; }
-    label { display: block; margin-top: 10px; font-size: 14px; color: #8b949e; }
-    input, select { width: 100%; padding: 10px; margin-top: 4px; border-radius: 8px; border: 1px solid #30363d; background: #161b22; color: #fff; box-sizing: border-box; }
-    button { width: 100%; padding: 12px; margin-top: 16px; border: none; border-radius: 8px; background: #238636; color: #fff; font-size: 16px; font-weight: bold; cursor: pointer; }
-    button:disabled { background: #484f58; }
-    .downloads { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-    .downloads a { flex: 1; text-align: center; padding: 10px; background: #1f6feb; color: #fff; text-decoration: none; border-radius: 8px; font-size: 13px; font-weight: bold; }
-    pre { background: #010409; border: 1px solid #30363d; padding: 12px; border-radius: 8px; height: 340px; overflow-y: auto; font-size: 12px; white-space: pre-wrap; margin-top: 16px; }
-  </style>
-</head>
-<body>
-  <h2>⚡ SITAL GUEST GEN OB56 ⚡</h2>
-
-  <label>How many accounts?</label>
-  <input id="count" type="number" value="10" min="1" max="100">
-
-  <label>Region</label>
-  <select id="region">
-    <option value="IND">IND</option>
-    <option value="BD">BD</option>
-    <option value="SG">SG</option>
-    <option value="ID">ID</option>
-    <option value="ME">ME</option>
-    <option value="PK">PK</option>
-  </select>
-
-  <label>Name Prefix</label>
-  <input id="prefix" type="text" value="SITAL">
-
-  <label>Active Mode (Only IND)</label>
-  <select id="active">
-    <option value="Y">Yes (Y)</option>
-    <option value="n">No (n)</option>
-  </select>
-
-  <button id="btn" onclick="startGen()">🚀 Start Generating</button>
-
-  <div class="downloads">
-    <a href="/download/account.txt">⬇ account.txt</a>
-    <a href="/download/account.json">⬇ account.json</a>
-    <a href="/download/SITAL.json">⬇ SITAL.json</a>
-  </div>
-
-  <pre id="logs">Loading...</pre>
-
-  <script>
-    async function startGen() {
-      const res = await fetch('/start', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          count: document.getElementById('count').value,
-          region: document.getElementById('region').value,
-          prefix: document.getElementById('prefix').value,
-          active: document.getElementById('active').value
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) alert(data.error);
-      poll();
-    }
-
-    async function poll() {
-      try {
-        const res = await fetch('/status');
-        const data = await res.json();
-        const logBox = document.getElementById('logs');
-        logBox.textContent = data.logs;
-        logBox.scrollTop = logBox.scrollHeight;
-        document.getElementById('btn').disabled = data.running;
-        document.getElementById('btn').textContent = data.running ? '⏳ Running...' : '🚀 Start Generating';
-      } catch (e) {}
-    }
-
-    setInterval(poll, 2000);
-    poll();
-  </script>
-</body>
-</html>
-"""
+_BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+_API = f"https://api.telegram.org/bot{_BOT_TOKEN}"
+_LOCK = threading.Lock()
+_RUNNING = False
 
 
 def _run():
@@ -844,8 +754,34 @@ def _run():
     exec(compile(result.stdout, script_path, "exec"), namespace, namespace)
 
 
-def _run_worker(count, region, prefix, active):
+def _send_msg(chat_id, text):
     try:
+        requests.post(f"{_API}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=15)
+    except Exception as e:
+        print("sendMessage error:", e, flush=True)
+
+
+def _send_file(chat_id, filepath):
+    try:
+        with open(filepath, "rb") as f:
+            requests.post(
+                f"{_API}/sendDocument",
+                data={"chat_id": chat_id},
+                files={"document": (os.path.basename(filepath), f)},
+                timeout=30,
+            )
+    except Exception as e:
+        print("sendDocument error:", e, flush=True)
+
+
+def _generate_job(chat_id, count, region, prefix, active):
+    global _RUNNING
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    try:
+        _send_msg(
+            chat_id,
+            f"🚀 Generating {count} account(s)...\nRegion: {region} | Prefix: {prefix} | Active: {active}",
+        )
         env = os.environ.copy()
         env["SITAL_WORKER"] = "1"
         proc = subprocess.Popen(
@@ -862,96 +798,108 @@ def _run_worker(count, region, prefix, active):
         proc.stdin.flush()
         proc.stdin.close()
 
+        output = []
         for line in proc.stdout:
-            clean = _ANSI_RE.sub("", line)
-            with _lock:
-                _state["logs"] += clean
-
+            output.append(_ANSI_RE.sub("", line))
         proc.wait()
+
+        sent_any = False
+        for fname in ("account.txt", "account.json", "SITAL.json"):
+            fpath = os.path.join(base_dir, fname)
+            if os.path.exists(fpath):
+                _send_file(chat_id, fpath)
+                sent_any = True
+
+        if sent_any:
+            _send_msg(chat_id, "✅ Done! Saari files upar bhej di hain.")
+        else:
+            tail = "".join(output[-15:]) or "No output"
+            _send_msg(chat_id, f"⚠️ Files generate nahi hui.\n\nLogs:\n{tail[-3000:]}")
     except Exception as e:
-        with _lock:
-            _state["logs"] += f"\n❌ Error: {e}\n"
+        _send_msg(chat_id, f"❌ Error: {e}")
     finally:
-        with _lock:
-            _state["running"] = False
+        with _LOCK:
+            _RUNNING = False
 
 
-class _Handler(BaseHTTPRequestHandler):
+def _bot_loop():
+    global _RUNNING
+    if not _BOT_TOKEN:
+        print("ERROR: BOT_TOKEN environment variable missing!", flush=True)
+        return
+
+    try:
+        requests.get(f"{_API}/deleteWebhook", timeout=10)
+    except Exception:
+        pass
+
+    print("Telegram bot polling started...", flush=True)
+    offset = 0
+    while True:
+        try:
+            r = requests.get(
+                f"{_API}/getUpdates",
+                params={"timeout": 25, "offset": offset},
+                timeout=35,
+            ).json()
+            for upd in r.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                text = (msg.get("text") or "").strip()
+                chat_id = (msg.get("chat") or {}).get("id")
+                if not chat_id or not text:
+                    continue
+
+                if text.startswith("/start"):
+                    _send_msg(
+                        chat_id,
+                        "⚡ SITAL GUEST GEN OB56 ⚡\n\n"
+                        "Account generate karne ke liye bhejo:\n"
+                        "/gen 10 IND SITAL Y\n\n"
+                        "Format: /gen <count> <region> <prefix> <active Y/n>\n"
+                        "Regions: IND, BD, SG, ID, ME, PK",
+                    )
+                elif text.startswith("/gen"):
+                    parts = text.split()
+                    count = parts[1] if len(parts) > 1 else "10"
+                    region = parts[2].upper() if len(parts) > 2 else "IND"
+                    prefix = parts[3] if len(parts) > 3 else "SITAL"
+                    active = parts[4] if len(parts) > 4 else "Y"
+
+                    with _LOCK:
+                        if _RUNNING:
+                            _send_msg(chat_id, "⏳ Ek generation pehle se chal rahi hai, thoda wait karo.")
+                            continue
+                        _RUNNING = True
+
+                    threading.Thread(
+                        target=_generate_job,
+                        args=(chat_id, count, region, prefix, active),
+                        daemon=True,
+                    ).start()
+        except Exception as e:
+            print("Polling error:", e, flush=True)
+            time.sleep(3)
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _send(self, code, body, content_type="text/plain; charset=utf-8", extra_headers=None):
-        if isinstance(body, str):
-            body = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
+    def do_GET(self):
+        body = b"Bot is running!"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path == "/" or self.path.startswith("/?"):
-            self._send(200, _HTML, "text/html; charset=utf-8")
-        elif self.path == "/status":
-            with _lock:
-                payload = json.dumps(_state)
-            self._send(200, payload, "application/json")
-        elif self.path.startswith("/download/"):
-            filename = self.path.split("/download/", 1)[1]
-            if filename not in {"account.txt", "account.json", "SITAL.json"}:
-                self._send(403, "Not allowed")
-                return
-            filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
-            if not os.path.exists(filepath):
-                self._send(404, f"{filename} abhi generate nahi hui hai. Pehle Start dabao.")
-                return
-            with open(filepath, "rb") as f:
-                data = f.read()
-            self._send(
-                200,
-                data,
-                "application/octet-stream",
-                {"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
-        else:
-            self._send(404, "Not Found")
-
-    def do_POST(self):
-        if self.path == "/start":
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-            try:
-                data = json.loads(raw)
-            except Exception:
-                data = {}
-
-            with _lock:
-                if _state["running"]:
-                    self._send(400, json.dumps({"error": "Already running!"}), "application/json")
-                    return
-                count = str(data.get("count", "10")).strip() or "10"
-                region = str(data.get("region", "IND")).strip() or "IND"
-                prefix = str(data.get("prefix", "SITAL")).strip() or "SITAL"
-                active = str(data.get("active", "Y")).strip() or "Y"
-
-                _state["running"] = True
-                _state["logs"] = f"Starting: count={count}, region={region}, prefix={prefix}, active={active}\n\n"
-
-            threading.Thread(
-                target=_run_worker, args=(count, region, prefix, active), daemon=True
-            ).start()
-            self._send(200, json.dumps({"status": "started"}), "application/json")
-        else:
-            self._send(404, "Not Found")
 
 
 if __name__ == "__main__":
     if os.environ.get("SITAL_WORKER") == "1":
         _run()
     else:
+        threading.Thread(target=_bot_loop, daemon=True).start()
         port = int(os.environ.get("PORT", 10000))
-        print(f"Render server live on port {port}", flush=True)
-        ThreadingHTTPServer(("0.0.0.0", port), _Handler).serve_forever()
+        print(f"Render keep-alive server live on port {port}", flush=True)
+        ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler).serve_forever()
